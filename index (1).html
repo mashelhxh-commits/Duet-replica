@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Memora</title>
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#FAF8F4;--bg2:#F1EDE6;--ink:#292724;--mute:#6f6a63;--acc:#8d645a;--line:#E9E3DB;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#1d1b19;--bg2:#292622;--ink:#F1EDE6;--mute:#aaa49b;--acc:#D8BEB2;--line:#3b3631;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,sans-serif}
+main{max-width:1000px;margin:auto;padding:24px 16px}
+h1,h2{font-family:"Playfair Display",serif;font-weight:400;margin:.2em 0}
+input,button,.btn{font:inherit;padding:11px 14px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--ink)}
+button,.btn{cursor:pointer}
+.primary{background:var(--acc);border-color:var(--acc);color:var(--bg)}
+.stack{display:grid;gap:10px;max-width:360px;margin:10vh auto}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0}
+.mute{color:var(--mute)}
+#grid{columns:3 220px;column-gap:14px}
+figure{break-inside:avoid;margin:0 0 18px}
+figure img{width:100%;display:block;cursor:zoom-in;background:var(--bg2);min-height:80px}
+figcaption{font-size:14px}
+figcaption button{padding:4px 9px;font-size:13px}
+body.drag{outline:3px dashed var(--acc);outline-offset:-8px}
+dialog{border:0;padding:0;background:#000;max-width:96vw;max-height:96vh}
+dialog img{display:block;max-width:96vw;max-height:92vh}
+#msg{position:fixed;left:16px;right:16px;bottom:16px;background:var(--bg2);padding:12px;display:none}
+</style>
+</head>
+<body>
+<main id="app">Loading…</main>
+<div id="msg" role="status"></div>
+<dialog id="view" onclick="this.close()"><img alt=""></dialog>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+// Paste your two values from Supabase > Project Settings > API (anon key only, never service_role)
+const URL_ = 'https://YOUR-PROJECT.supabase.co', KEY = 'YOUR-ANON-KEY';
+
+const db = supabase.createClient(URL_, KEY), bucket = () => db.storage.from('photos');
+const $ = s => document.querySelector(s), app = $('#app');
+const here = location.origin + location.pathname;
+const invite = new URLSearchParams(location.search).get('code');
+if (invite) localStorage.setItem('invite', invite);
+let user, me, couple, people = [], items = [], favOnly = false, channel, timer;
+
+function say(t){ const m=$('#msg'); m.textContent=t; m.style.display='block'; clearTimeout(timer); timer=setTimeout(()=>m.style.display='none',5000); }
+function ok(r){ if(r.error){ say(r.error.message); throw r.error; } return r.data; }
+function el(tag, text, fn){ const e=document.createElement(tag); if(text) e.textContent=text; if(fn) e.onclick=fn; return e; }
+
+function authView(){
+  app.innerHTML=`<form class="stack"><h1>Memora</h1><p class="mute">Two lives. One collection of memories.</p>
+  <input id="em" type="email" placeholder="Email" required><input id="pw" type="password" placeholder="Password (8+ characters)" minlength="8">
+  <button class="primary" value="in">Sign in</button><button value="up">Create account</button><button value="reset" formnovalidate>Reset password</button></form>`;
+  app.firstChild.onsubmit=async e=>{
+    e.preventDefault(); const email=$('#em').value, password=$('#pw').value, a=e.submitter?.value||'in';
+    if(a==='reset'){ ok(await db.auth.resetPasswordForEmail(email,{redirectTo:here})); return say('Check your email for the reset link.'); }
+    if(a==='up'){ ok(await db.auth.signUp({email,password,options:{emailRedirectTo:here}})); return say('Check your email to confirm your account.'); }
+    ok(await db.auth.signInWithPassword({email,password}));
+  };
+}
+function newPassword(){
+  app.innerHTML=`<form class="stack"><h2>Choose a new password</h2><input id="pw" type="password" minlength="8" required><button class="primary">Save password</button></form>`;
+  app.firstChild.onsubmit=async e=>{ e.preventDefault(); ok(await db.auth.updateUser({password:$('#pw').value})); say('Password saved.'); start(); };
+}
+function pairView(){
+  app.innerHTML=`<div class="stack"><h2>Set up your shared space</h2><input id="nm" placeholder="Your name" maxlength="40">
+  <label>Together since <input id="since" type="date"></label><button class="primary" id="make">Create our space</button>
+  <p class="mute">Or join your partner</p><input id="code" placeholder="Invitation code"><button id="join">Join partner</button><button id="out">Sign out</button></div>`;
+  $('#code').value=localStorage.getItem('invite')||'';
+  const name=()=>$('#nm').value.trim();
+  $('#make').onclick=async()=>{ if(!name()||!$('#since').value) return say('Add your name and date.'); ok(await db.rpc('create_couple',{p_name:name(),p_started:$('#since').value})); start(); };
+  $('#join').onclick=async()=>{ if(!name()) return say('Add your name.'); ok(await db.rpc('join_couple',{p_code:$('#code').value,p_name:name()})); localStorage.removeItem('invite'); start(); };
+  $('#out').onclick=()=>db.auth.signOut();
+}
+
+async function start(){
+  me=ok(await db.from('members').select().eq('user_id',user.id).maybeSingle());
+  if(!me) return pairView();
+  couple=ok(await db.from('couples').select().single());
+  people=ok(await db.from('members').select());
+  home();
+  if(channel) db.removeChannel(channel);
+  channel=db.channel('m').on('postgres_changes',{event:'*',schema:'public',table:'memories'},load).subscribe();
+}
+
+function home(){
+  const since=new Date(couple.started+'T00:00'), today=new Date(); today.setHours(0,0,0,0);
+  const next=new Date(since); next.setFullYear(today.getFullYear()); if(next<today) next.setFullYear(today.getFullYear()+1);
+  app.innerHTML=`<h1 id="who"></h1><p id="days"></p><div class="row" id="inv"></div>
+  <div class="row"><label class="btn primary">Add photos<input id="files" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden></label>
+  <input id="q" type="search" placeholder="Search captions"><button id="fav"></button><button id="out">Sign out</button><button id="leave">Disconnect</button></div><div id="grid"></div>`;
+  $('#who').textContent=people.map(p=>p.name).join(' & ');
+  $('#days').textContent=`Together for ${Math.round((today-since)/864e5)} days. Your next anniversary is in ${Math.round((next-today)/864e5)} days.`;
+  if(people.length<2 && couple.code){
+    const link=`${here}?code=${couple.code}`;
+    $('#inv').append(el('span','Invitation code: '+couple.code), el('button','Copy invite link',async()=>{ await navigator.clipboard.writeText(link); say('Link copied.'); }));
+  }
+  $('#files').onchange=e=>upload(e.target.files);
+  $('#q').oninput=draw;
+  const fav=$('#fav'), label=()=>fav.textContent=favOnly?'Show all':'Show favourites';
+  label(); fav.onclick=()=>{ favOnly=!favOnly; label(); draw(); };
+  $('#out').onclick=()=>db.auth.signOut();
+  $('#leave').onclick=async()=>{ if(confirm('Disconnect from this shared space? You will lose access to its photos.')){ ok(await db.rpc('leave_couple')); start(); } };
+  load();
+}
+
+async function upload(files){
+  if(!me) return;
+  for(const f of files){
+    if(!/^image\/(jpeg|png|webp)$/.test(f.type)||f.size>15728640){ say(f.name+': use JPG, PNG or WebP under 15 MB.'); continue; }
+    say('Uploading '+f.name+'…');
+    const path=`${me.couple_id}/${crypto.randomUUID()}.${f.type.split('/')[1]}`;
+    ok(await bucket().upload(path,f));
+    const r=await db.from('memories').insert({couple_id:me.couple_id,path});
+    if(r.error){ await bucket().remove([path]); ok(r); }
+  }
+  load();
+}
+
+async function load(){
+  if(!$('#grid')) return;
+  items=ok(await db.from('memories').select().order('created_at',{ascending:false}));
+  if(items.length){
+    const urls=ok(await bucket().createSignedUrls(items.map(i=>i.path),3600));
+    items.forEach(i=>i.url=urls.find(u=>u.path===i.path)?.signedUrl);
+  }
+  draw();
+}
+
+function draw(){
+  const grid=$('#grid'); if(!grid) return;
+  const q=$('#q').value.toLowerCase();
+  grid.replaceChildren();
+  for(const m of items.filter(m=>(!favOnly||m.favourite)&&m.caption.toLowerCase().includes(q))){
+    const fig=el('figure'), img=el('img',null,()=>{ $('#view img').src=m.url; $('#view').showModal(); }), cap=el('figcaption');
+    img.src=m.url; img.alt=m.caption||'Shared photo'; img.loading='lazy';
+    const who=people.find(p=>p.user_id===m.user_id)?.name||'Former partner';
+    const edit=async v=>{ ok(await db.from('memories').update(v).eq('id',m.id)); load(); };
+    cap.append(el('div',m.caption), el('div',`${who}, ${new Date(m.created_at).toLocaleDateString()}`),
+      el('button',m.favourite?'★ Favourite':'☆ Favourite',()=>edit({favourite:!m.favourite})),
+      el('button','Caption',()=>{ const c=prompt('Caption',m.caption); if(c!==null) edit({caption:c.slice(0,300)}); }),
+      el('button','Download',async()=>{ location.href=ok(await bucket().createSignedUrl(m.path,60,{download:true})).signedUrl; }),
+      el('button','Delete',async()=>{ if(!confirm('Delete this photo for both of you?')) return; ok(await db.from('memories').delete().eq('id',m.id)); await bucket().remove([m.path]); load(); }));
+    fig.append(img,cap); grid.append(fig);
+  }
+  if(!grid.children.length) grid.textContent=items.length?'No photos match.':'Add your first photo together.';
+}
+
+ondragover=e=>{ e.preventDefault(); document.body.classList.add('drag'); };
+ondragleave=()=>document.body.classList.remove('drag');
+ondrop=e=>{ e.preventDefault(); ondragleave(); upload(e.dataTransfer.files); };
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden && me) start(); });
+
+db.auth.onAuthStateChange((event,session)=>setTimeout(()=>{
+  const id=user?.id; user=session?.user;
+  if(event==='PASSWORD_RECOVERY') return newPassword();
+  if(!user){ me=null; if(channel) db.removeChannel(channel); return authView(); }
+  if(id!==user.id) start();
+},0));
+</script>
+</body>
+</html>
